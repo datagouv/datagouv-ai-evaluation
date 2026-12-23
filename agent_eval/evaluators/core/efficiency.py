@@ -1,6 +1,6 @@
 """
 Efficiency metrics: latency and token usage, plus derived efficiency scores.
-Pure arithmetic — no LLM calls, no Opik imports.
+Pure arithmetic — no LLM calls, no Langfuse imports.
 """
 
 from dataclasses import dataclass

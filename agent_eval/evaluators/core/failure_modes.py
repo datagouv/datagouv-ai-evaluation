@@ -1,6 +1,6 @@
 """
 LLM-as-a-judge for failure mode detection.
-Uses pydantic-ai Agent — model-agnostic. No Opik imports.
+Uses pydantic-ai Agent — model-agnostic. No Langfuse imports.
 Silently skips if failure_modes.yml is empty or not yet populated.
 """
 

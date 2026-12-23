@@ -6,7 +6,7 @@ semantic baseline (RequiredAction lists). Two granularities:
   - action-type level: distinct semantic action names (set-based)
   - action-instance level: per action instance, params judged by action_params
 
-Pure Python — no LLM calls, no Opik imports.
+Pure Python — no LLM calls, no Langfuse imports.
 """
 
 from dataclasses import dataclass
