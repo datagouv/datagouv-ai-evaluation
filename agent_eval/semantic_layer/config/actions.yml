@@ -13,7 +13,7 @@
     description: |
       search dataset candidates based on a query and/or filters
     mcp:
-      - version: "<=0.2.24"
+      - version: ""
         tools:
           - name: search_datasets
     cli:
@@ -29,7 +29,7 @@
     description: |
       search dataservice candidates based on a query and/or filters
     mcp:
-      - version: "<=0.2.24"
+      - version: ""
         tools:
           - name: search_dataservices
     cli:
@@ -45,7 +45,7 @@
     description: |
       get metadata of a dataset based on dataset_id
     mcp:
-      - version: "<=0.2.24"
+      - version: ""
         tools:
           - name: get_dataset_info
     cli:
@@ -62,7 +62,7 @@
     description: |
       list the resources tied to a dataset based on dataset_id
     mcp:
-      - version: "<=0.2.24"
+      - version: ""
         tools:
           - name: list_dataset_resources
     cli:
@@ -79,7 +79,7 @@
     description: |
       get basic metadata of a resource (title, URL, format, size, description)
     mcp:
-      - version: "<=0.2.24"
+      - version: ""
         tools:
           - name: get_resource_info
     cli:
@@ -98,7 +98,7 @@
       MCP access is a proxy via query_resource_data with small page_size and no other args;
       native endpoint via tabular API.
     mcp:
-      - version: "<=0.2.24"
+      - version: ""
         tools:
           - name: query_resource_data
             criteria: "page_size is set to a low value (<= 5) and no other filtering or aggregation args are provided"
@@ -116,7 +116,7 @@
       Get data rows of a specific resource — with or without filtering, aggregation,
       or local computation on that data.
     mcp:
-      - version: "<=0.2.24"
+      - version: ""
         tools:
           - name: query_resource_data
     cli:
@@ -137,7 +137,7 @@
     description: |
       get metadata of a dataservice (API) based on dataservice_id
     mcp:
-      - version: "<=0.2.24"
+      - version: ""
         tools:
           - name: get_dataservice_info
     cli:
@@ -153,7 +153,7 @@
     description: |
       get the OpenAPI specification of a dataservice
     mcp:
-      - version: "<=0.2.24"
+      - version: ""
         tools:
           - name: get_dataservice_openapi_spec
     cli:

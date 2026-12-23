@@ -5,7 +5,7 @@
 
 query:
   - mcp:
-      version: "<=0.2.24"
+      version: ""
       name: "query"
   - api:
       version: "==1"
@@ -16,7 +16,7 @@ query:
 
 dataset_id:
   - mcp:
-      version: "<=0.2.24"
+      version: ""
       name: "dataset_id"
   - api:
       version: "==1"
@@ -27,7 +27,7 @@ dataset_id:
 
 resource_id:
   - mcp:
-      version: "<=0.2.24"
+      version: ""
       name: "resource_id"
   - api:
       version: "==1"
@@ -38,7 +38,7 @@ resource_id:
 
 dataservice_id:
   - mcp:
-      version: "<=0.2.24"
+      version: ""
       name: "dataservice_id"
   - api:
       version: "==1"
