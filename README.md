@@ -4,9 +4,9 @@ An evaluation framework for AI agent's data.gouv.fr toolsets — measuring respo
 
 ## At a glance
 
-A configurable cross-product of **evaluation type × model × capabilities (MCP, cli, skills.md...) × system prompt** runs against a curated set of real data.gouv.fr questions. Each agent run is scored with LLM-as-a-judge and deterministic metrics, aggregated at experiment level, and stored in self-hosted [Opik](https://www.comet.com/docs/opik/) so you can compare configurations side by side.
+A configurable cross-product of **evaluation type × model × capabilities (MCP, cli, skills.md...) × system prompt** runs against a curated set of real data.gouv.fr questions. Each agent run is scored with LLM-as-a-judge and deterministic metrics, aggregated at experiment level, and stored in self-hosted [Langfuse](https://langfuse.com/docs) so you can compare configurations side by side.
 
-**Quick start:** start Opik (`./opik.sh`), `uv sync`, copy `.env.example` to `.env`, then `uv run python -m agent_eval.experiment.run_experiments`. Full walkthrough in [§3 Setup](#setup--running-evaluations).
+**Quick start:** start Langfuse (`docker compose up`), `uv sync`, copy `.env.example` to `.env` and fill it in, then `uv run python -m agent_eval.experiment.run_experiments`. Full walkthrough in [§3 Setup](#setup--running-evaluations).
 
 **Navigate this README:** [1. Purpose & Goals](#1-purpose--goals) · [2. Core Concepts](#2-core-concepts) · [3. Technical Documentation](#3-technical-documentation) · [4. Limitations](#4-limitations)
 
@@ -233,7 +233,7 @@ For full formulas, every emitted score name, and the cross-platform / paper attr
 | Language | Python 3.12+ |
 | Package manager | [uv](https://docs.astral.sh/uv/) |
 | Agent framework | [pydantic-ai](https://ai.pydantic.dev/) |
-| Experiment tracking | [Opik](https://www.comet.com/docs/opik/) (self-hosted) |
+| Experiment tracking | [Langfuse](https://langfuse.com/docs) v4 (self-hosted) |
 | Models | MistralAI · OpenAI · Albert (Etalab) — all OpenAI-compatible |
 | Code execution | Docker — isolated Python/CLI sandbox |
 | Web search | DuckDuckGo (`ddgs`) + HTTP fetch |
@@ -245,15 +245,15 @@ For full formulas, every emitted score name, and the cross-platform / paper attr
 
 **Prerequisites:** Python 3.12+, [uv](https://docs.astral.sh/uv/), Docker (required only for `code` or `datagouv-cli` capabilities)
 
-#### Step 1 — Start Opik (self-hosted)
+#### Step 1 — Start Langfuse (self-hosted)
 
 ```bash
-git clone https://github.com/comet-ml/opik.git
-cd opik && ./opik.sh
+git clone https://github.com/langfuse/langfuse.git
+cd langfuse && docker compose up
 ```
 
-The Opik UI will be available at [http://localhost:5173](http://localhost:5173).
-Full instructions: [Opik local deployment guide](https://www.comet.com/docs/opik/self-host/local_deployment)
+The UI will be available at [http://localhost:3000](http://localhost:3000). Create a project for the evaluations, then an API key pair in its settings.
+Full instructions: [Langfuse self-hosting guide](https://langfuse.com/self-hosting)
 
 #### Step 2 — Clone & install
 
@@ -269,15 +269,9 @@ uv sync
 cp .env.example .env
 ```
 
-Edit `.env` and fill in the environment variables values.
+Edit `.env` and fill in the values. The three `LANGFUSE_*` variables are required, except for `--dry-run`.
 
 At least one model API key is required. The active model(s) are controlled by `benchmark/config/models.yml`.
-
-#### Step 4 — Configure Opik SDK
-
-```bash
-uv run opik configure   # enter http://localhost:5173 when prompted
-```
 
 #### Running evaluations
 
@@ -291,6 +285,9 @@ uv run python -m agent_eval.experiment.run_experiments --evaluation-type mcp_ver
 # Limit to N tasks (for smoke-testing)
 uv run python -m agent_eval.experiment.run_experiments --nb-samples 1
 
+# Test on 3 tasks, leaving out those whose data.gouv.fr resources have changed
+uv run python -m agent_eval.experiment.run_experiments --skip-invalid --nb-samples 3
+
 # Skip data.gouv.fr resource pre-flight checks
 uv run python -m agent_eval.experiment.run_experiments --no-validate
 
@@ -298,9 +295,9 @@ uv run python -m agent_eval.experiment.run_experiments --no-validate
 uv run python -m agent_eval.experiment.run_experiments --dry-run
 ```
 
-**Where to find results in Opik:**
-- Experiment scores → **Datasets → `datagouv_tasks_v2` → Experiments tab**
-- LLM traces → **Projects → `<OPIK_PROJECT_NAME>`**
+**Where to find results in Langfuse:**
+- Experiment scores → the results link logged at the end of each experiment, or the `datagouv_tasks` dataset
+- Agent traces (model requests, tool calls, tokens) → open an item of the experiment
 
 ---
 
@@ -335,7 +332,7 @@ agent_eval/
 │       └── action_args.yml          # Semantic arg name → framework-specific arg name
 │
 ├── evaluators/
-│   ├── core/                        # Pure evaluation logic — no Opik dependency
+│   ├── core/                        # Pure evaluation logic — no Langfuse dependency
 │   │   ├── _math.py                 # Shared safe_div, f1_score helpers
 │   │   ├── action_mapper.py         # Literal tool calls → semantic action instances
 │   │   ├── action_params.py         # LLM judge: action parameter correctness
@@ -349,7 +346,7 @@ agent_eval/
 │   │   │   ├── judge_model.yml      # Which model acts as the LLM judge
 │   │   │   └── failure_modes.yml    # Failure mode names and descriptions
 │   │   └── prompts/                 # Prompt builders, one per evaluator
-│   └── opik/                        # Opik BaseMetric wrappers
+│   └── langfuse/                    # Langfuse evaluators
 │       ├── result_accuracy_metric.py    # result_accuracy + efficiency + failure_modes
 │       ├── action_metric.py             # action_mapper + usage + params + trajectory
 │       ├── tool_call_stats_metric.py    # Literal tool call counts (no LLM)
@@ -358,8 +355,8 @@ agent_eval/
 └── experiment/
     ├── run_experiments.py           # CLI entry point
     ├── run_config.py                # Builds run configs, fetches MCP tool schemas
-    ├── task.py                      # Agent runner + Opik trace hooks
-    ├── tracing.py                   # Opik endpoint reachability check
+    ├── task.py                      # Agent runner, traced by pydantic-ai
+    ├── tracing.py                   # Langfuse client and connection check
     ├── mcp_tools_getter.py          # MCP tool schema discovery
     └── agent/
         ├── builder.py               # Assembles toolsets from capability list
@@ -375,7 +372,8 @@ doc/
 └── implementation_notes.md          # Architecture decisions and known issues
 
 tests/
-└── test_action_metrics.py           # Unit tests for action mapper and usage metrics
+├── test_action_metrics.py           # Unit tests for action mapper and usage metrics
+└── test_langfuse.py                 # Dataset sync, evaluators and aggregation (offline)
 ```
 
 ---
@@ -419,8 +417,9 @@ The pre-commit hook automatically:
 
 1. Create `agent_eval/tasks/config/task_XXXX.yml` following the format in `example_task_0000.yml`
 2. Set `meta.status: draft` while iterating, `active` when ready
-3. Bump `DATASET_VERSION` in `run_experiments.py` so the Opik dataset is refreshed
-4. Validate with `--dry-run --no-validate` before running agents
+3. Validate with `--dry-run --no-validate` before running agents
+
+The Langfuse dataset is updated at the start of the next run: new and edited tasks are written, tasks that are no longer active are archived.
 
 **Adding a model**
 

@@ -1,6 +1,6 @@
 # Metrics
 
-Score names listed here match exactly what `agent_eval/evaluators/opik/` emits and what shows up in Opik. All scores are in `[0, 1]` unless otherwise stated; higher is better unless flagged.
+Score names listed here match exactly what `agent_eval/evaluators/langfuse/` emits and what shows up in Langfuse. All scores are in `[0, 1]` unless otherwise stated; higher is better unless flagged.
 
 **Metric type:**
 
@@ -17,9 +17,9 @@ Emitted by three metric classes:
 
 | Class | File | What it produces |
 |---|---|---|
-| `ResultAccuracyMetric` | `evaluators/opik/result_accuracy_metric.py` | Answer correctness, efficiency, failure modes |
-| `ToolCallStatsMetric` | `evaluators/opik/tool_call_stats_metric.py` | Literal tool-call counts |
-| `ActionMetric` | `evaluators/opik/action_metric.py` | Semantic action usage, parameter correctness, trajectory adherence |
+| `ResultAccuracyMetric` | `evaluators/langfuse/result_accuracy_metric.py` | Answer correctness, efficiency, failure modes |
+| `ToolCallStatsMetric` | `evaluators/langfuse/tool_call_stats_metric.py` | Literal tool-call counts |
+| `ActionMetric` | `evaluators/langfuse/action_metric.py` | Semantic action usage, parameter correctness, trajectory adherence |
 
 ### Result accuracy (`ResultAccuracyMetric`)
 
@@ -101,7 +101,7 @@ Built on the semantic action layer (`agent_eval/semantic_layer/`). The action ma
 
 ## Experiment-level aggregates
 
-Computed by `experiment_metrics.compute_experiment_metrics` and emitted as Opik experiment-level scores:
+Computed by `experiment_metrics.compute_experiment_metrics` and emitted as Langfuse experiment-level scores:
 
 - **Totals** (`_TOTAL_METRICS`) — summed across all tasks: `total_tool_calls`, `total_actions_made`, all the `required_*` / `matched_*` counts, the `calls_*` capability counters, `total_validated_criteria_*`, `total_criteria_*`, `token_usage`.
 - **Averages** (`_AVG_METRICS`) — mean across tasks: `result_accuracy_*`, `action_success_rate`, `action_mapped_fraction`, all the `precision/recall/f1_action*` rates, `trajectory_adherence_*`, `latency_ms`, `token_efficiency_*`, `time_efficiency_*`.
