@@ -1,43 +1,43 @@
-import logging
 import os
-import socket
-from urllib.parse import urlparse
 
-logger = logging.getLogger(__name__)
+from langfuse import Langfuse
 
-_INITIALIZED = False
+_REQUIRED_SETTINGS = (
+    "LANGFUSE_PUBLIC_KEY",
+    "LANGFUSE_SECRET_KEY",
+    "LANGFUSE_BASE_URL",
+)
 
 
-def _check_endpoint(endpoint: str, timeout: float = 5.0) -> None:
-    """Raise RuntimeError if the Opik OTLP endpoint is not reachable via TCP."""
-    parsed = urlparse(endpoint)
-    host = parsed.hostname or "localhost"
-    port = parsed.port or 80
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            pass
-    except OSError as exc:
+def langfuse_client() -> Langfuse:
+    """Return a Langfuse client whose server and credentials have been checked.
+
+    All three settings are required: without a base URL the SDK would silently fall
+    back to Langfuse Cloud, and without keys it would run as a no-op.
+
+    Creating the client also sets the global OpenTelemetry tracer provider, which is
+    how the pydantic-ai spans of the evaluated agent (see task.py) reach Langfuse.
+    """
+    missing = [name for name in _REQUIRED_SETTINGS if not os.environ.get(name)]
+    if missing:
         raise RuntimeError(
-            f"Opik OTLP endpoint {endpoint!r} is not reachable: {exc}. "
-            "Is your local Opik instance running? "
-            "Set OTEL_EXPORTER_OTLP_ENDPOINT in your .env "
-            "(e.g. http://localhost:5173/api/v1/private/otel)."
-        ) from exc
+            f"Missing Langfuse setting(s): {', '.join(missing)}. "
+            "Add them to your .env file (see .env.example)."
+        )
 
-
-def setup_tracing() -> None:
-    global _INITIALIZED
-    if _INITIALIZED:
-        return
-
-    endpoint = os.getenv(
-        "OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:5173/api/v1/private/otel"
+    base_url = os.environ["LANGFUSE_BASE_URL"]
+    client = Langfuse(
+        public_key=os.environ["LANGFUSE_PUBLIC_KEY"],
+        secret_key=os.environ["LANGFUSE_SECRET_KEY"],
+        base_url=base_url,
     )
-    _check_endpoint(endpoint)
-
-    # Intentionally NOT calling logfire.instrument_pydantic_ai(): it instruments
-    # every pydantic-ai agent globally (task agents AND every LLM judge), flooding
-    # Opik with hundreds of orphan "agent run" OTLP traces. Agent activity is traced
-    # via the manual @opik.track spans in task.py, which the eval engine links to
-    # experiment items. This call only pre-flights that the Opik instance is up.
-    _INITIALIZED = True
+    try:
+        authenticated = client.auth_check()
+    except Exception as exc:
+        raise RuntimeError(
+            f"Cannot connect to Langfuse at {base_url}: {exc}. "
+            "Is the instance running, and do the keys belong to it?"
+        ) from exc
+    if not authenticated:
+        raise RuntimeError(f"Langfuse at {base_url} rejected the configured keys.")
+    return client

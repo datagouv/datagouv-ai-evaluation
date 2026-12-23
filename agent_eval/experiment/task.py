@@ -4,17 +4,15 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-import opik
 from dotenv import load_dotenv
-from opik import opik_context
+from langfuse import Langfuse
 from pydantic_ai import Agent
 from pydantic_ai.messages import (
     ModelResponse,
-    TextPart,
-    ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
 )
+from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.tools import Tool as PydanticTool
 
 from agent_eval.experiment.agent import build_toolsets
@@ -82,7 +80,6 @@ class AgentResult:
     available_tools_schema: list[dict] = field(default_factory=list)
     latency_ms: float = 0.0
     token_usage: int = 0
-    messages: list = field(default_factory=list)
 
 
 # ── Agent runner ──────────────────────────────────────────────────────────────
@@ -125,7 +122,10 @@ async def _run_agent_inner(
         tools=individual_tools,  # pydantic-ai accepts empty list; None causes TypeError
         toolsets=toolsets or None,
         system_prompt=system_prompt,
-        instrument=False,
+        # Per-agent on purpose: Agent.instrument_all() would also trace every LLM judge.
+        # Aggregated names: otherwise the agent span repeats the token usage of its model
+        # requests and Langfuse counts every token twice.
+        instrument=InstrumentationSettings(use_aggregated_usage_attribute_names=True),
     )
 
     logger.info("Running agent: %s (capabilities=%s)", agent_name, capabilities)
@@ -149,133 +149,10 @@ async def _run_agent_inner(
         available_tools_schema=task.get("mcp_tools_schema", []),
         latency_ms=net_latency_ms,
         token_usage=token_usage,
-        messages=list(run_result.new_messages()),
     )
 
 
-# ── Opik-native tracing ───────────────────────────────────────────────────────
-
-
-@opik.track(type="tool", capture_input=False, capture_output=False)
-def _log_tool_span(name: str, arguments: Any, result: Any) -> None:
-    """One Opik child span per tool call, nested under the parent LLM-turn span."""
-    opik_context.update_current_span(
-        name=name,
-        input={
-            "arguments": arguments
-            if isinstance(arguments, dict)
-            else {"raw": str(arguments)}
-        },
-        output={"result": str(result)[:4000] if result is not None else None},
-    )
-
-
-@opik.track(type="llm", capture_input=False, capture_output=False)
-def _log_thinking_span(thinking: str) -> None:
-    """One Opik child span for the model's thinking block, nested under the LLM-turn span.
-
-    Uses type="llm" so Opik's UI renders the output in the chat-style text panel
-    (type="general" only shows a raw JSON blob with no dedicated text area).
-    The "output" key is used because Opik's LLM span renderer surfaces that key
-    as the primary display text.
-    """
-    logger.debug("Logging thinking span (%d chars)", len(thinking))
-    opik_context.update_current_span(
-        name="thinking",
-        input={},
-        output={"output": thinking},
-    )
-
-
-@opik.track(type="llm", capture_input=False, capture_output=False)
-def _log_llm_turn(
-    turn: int,
-    text: str,
-    thinking: str,
-    tool_parts: list,
-    tool_returns: dict,
-    model: str,
-) -> None:
-    """One Opik LLM span per ModelResponse, with thinking and tool calls nested beneath it."""
-    opik_context.update_current_span(
-        name=f"llm_turn_{turn}",
-        input={},
-        output={"text": text} if text else {},
-        model=model,
-    )
-    if thinking:
-        _log_thinking_span(thinking)
-    for tc in tool_parts:
-        try:
-            args = tc.args_as_dict()
-        except Exception:
-            args = {
-                "raw": tc.args_as_json_str()
-                if hasattr(tc, "args_as_json_str")
-                else str(tc.args)
-            }
-        _log_tool_span(
-            tc.tool_name,
-            args,
-            tool_returns.get(tc.tool_call_id),
-        )
-
-
-def _log_messages_as_spans(messages: list, model: str) -> None:
-    """
-    Walk pydantic-ai message history and create one Opik LLM span per ModelResponse,
-    with tool calls as child tool spans.  This surfaces the full thinking chain
-    (text before/between/after tool calls) in the Opik trace tree.
-    """
-    # Pre-collect all tool return payloads keyed by tool_call_id
-    tool_returns: dict[str, Any] = {}
-    for msg in messages:
-        for part in getattr(msg, "parts", []):
-            if isinstance(part, ToolReturnPart):
-                tool_returns[part.tool_call_id] = part.content
-
-    turn = 0
-    for msg in messages:
-        if not isinstance(msg, ModelResponse):
-            continue
-        parts = getattr(msg, "parts", [])
-        text_parts = [p for p in parts if isinstance(p, TextPart)]
-        thinking_parts = [p for p in parts if isinstance(p, ThinkingPart)]
-        tool_parts = [p for p in parts if isinstance(p, ToolCallPart)]
-        if not text_parts and not thinking_parts and not tool_parts:
-            continue
-        turn += 1
-        text = "\n".join(p.content for p in text_parts)
-        thinking = "\n".join(p.content for p in thinking_parts)
-        _log_llm_turn(turn, text, thinking, tool_parts, tool_returns, model)
-
-
-@opik.track(type="llm", capture_input=False, capture_output=False)
-async def _run_agent_and_log(task_data: dict[str, Any]) -> AgentResult:
-    """
-    Run the agent inside an Opik span so the trace nests under the evaluation task.
-    Each LLM turn is logged as a child LLM span; tool calls nest under their turn.
-    """
-    result = await run_agent(task_data)
-    model_name = task_data.get("model", {}).get("name", "unknown")
-
-    opik_context.update_current_span(
-        name=f"agent:{model_name}",
-        input={"prompt": task_data.get("prompt", "")},
-        output={"answer": result.answer},
-        model=model_name,
-        usage={
-            "total_tokens": result.token_usage,
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-        },
-    )
-    _log_messages_as_spans(result.messages, model_name)
-
-    return result
-
-
-# ── Task factory for Opik evaluate() ─────────────────────────────────────────
+# ── Task factory for Langfuse run_experiment() ───────────────────────────────
 
 _MAX_RETRIES = 5
 _RETRY_BACKOFF = [
@@ -287,30 +164,34 @@ _RETRY_BACKOFF = [
 ]  # Albert API RPM quota is 10; first wait > 60s ensures the window resets
 
 
-def make_task(run_config: dict[str, Any]):
-    def task(dataset_item: dict) -> dict:
-        task_data = dataset_item["input"] | run_config
+def make_task(run_config: dict[str, Any], langfuse: Langfuse):
+    # Async because run_experiment() calls the task from a running event loop.
+    async def task(*, item, **_) -> dict[str, Any] | None:
+        task_data = item.input | run_config
         last_exc: Exception | None = None
 
         for attempt in range(_MAX_RETRIES):
             try:
-                result = asyncio.run(_run_agent_and_log(task_data))
+                result = await run_agent(task_data)
                 return {
-                    "output": {
-                        "answer": result.answer,
-                        "actual_tool_calls": result.actual_tool_calls,
-                        "available_tools": result.available_tools,
-                        "available_tool_names": result.available_tool_names,
-                        "available_tools_schema": result.available_tools_schema,
-                        "latency_ms": result.latency_ms,
-                        "token_usage": result.token_usage,
-                        "mcp_version": task_data.get("mcp_version"),
-                        "capabilities": task_data.get("capabilities", []),
-                    }
+                    "answer": result.answer,
+                    "actual_tool_calls": result.actual_tool_calls,
+                    "available_tools": result.available_tools,
+                    "available_tool_names": result.available_tool_names,
+                    "available_tools_schema": result.available_tools_schema,
+                    "latency_ms": result.latency_ms,
+                    "token_usage": result.token_usage,
+                    "mcp_version": task_data.get("mcp_version"),
+                    "capabilities": task_data.get("capabilities", []),
                 }
             except CapabilityUnavailableError as exc:
                 logger.error("Skipping task — capability unavailable: %s", exc)
-                return {"output": None, "skipped": True, "skip_reason": str(exc)}
+                langfuse.update_current_span(
+                    metadata={"skipped": True, "skip_reason": str(exc)},
+                    level="WARNING",
+                    status_message=f"Skipped: {exc}",
+                )
+                return None
             except Exception as exc:
                 last_exc = exc
                 wait = _RETRY_BACKOFF[min(attempt, len(_RETRY_BACKOFF) - 1)]
@@ -322,21 +203,19 @@ def make_task(run_config: dict[str, Any]):
                     wait,
                     exc_info=True,
                 )
-                time.sleep(wait)
+                await asyncio.sleep(wait)
 
         logger.error("Task failed after %d attempts: %s", _MAX_RETRIES, last_exc)
         return {
-            "output": {
-                "answer": "",
-                "actual_tool_calls": [],
-                "available_tools": task_data.get("mcp_tools_description", ""),
-                "available_tool_names": task_data.get("mcp_tool_names", []),
-                "available_tools_schema": task_data.get("mcp_tools_schema", []),
-                "latency_ms": 0.0,
-                "token_usage": 0,
-                "mcp_version": task_data.get("mcp_version"),
-                "capabilities": task_data.get("capabilities", []),
-            }
+            "answer": "",
+            "actual_tool_calls": [],
+            "available_tools": task_data.get("mcp_tools_description", ""),
+            "available_tool_names": task_data.get("mcp_tool_names", []),
+            "available_tools_schema": task_data.get("mcp_tools_schema", []),
+            "latency_ms": 0.0,
+            "token_usage": 0,
+            "mcp_version": task_data.get("mcp_version"),
+            "capabilities": task_data.get("capabilities", []),
         }
 
     return task

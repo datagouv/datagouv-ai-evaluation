@@ -463,17 +463,24 @@ async def validate_all_tasks(
     return {task.task_id: list(results) for task, results in zip(tasks, task_results)}
 
 
-def raise_on_errors(results: dict[str, list[ValidationResult]]) -> None:
-    """
-    If any error-severity validation failures exist, print a report and exit with code 1.
-    Humans must resolve each error (e.g. delete the stale snapshot file) before re-running.
-    """
-    errors: list[tuple[str, ValidationResult]] = [
+def blocking_errors(
+    results: dict[str, list[ValidationResult]],
+) -> list[tuple[str, ValidationResult]]:
+    """The failed error-severity checks, each with the id of its task."""
+    return [
         (task_id, r)
         for task_id, task_results in results.items()
         for r in task_results
         if r.severity == "error" and not r.passed
     ]
+
+
+def raise_on_errors(results: dict[str, list[ValidationResult]]) -> None:
+    """
+    If any error-severity validation failures exist, print a report and exit with code 1.
+    Humans must resolve each error (e.g. delete the stale snapshot file) before re-running.
+    """
+    errors = blocking_errors(results)
 
     if not errors:
         return
