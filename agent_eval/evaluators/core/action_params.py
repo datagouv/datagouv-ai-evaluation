@@ -3,7 +3,7 @@ LLM-as-a-judge for semantic-action parameter correctness.
 
 Operates in semantic space: the actual inputs are the mapped action instances
 (action name + extracted args) produced by action_mapper, not literal tool calls.
-Uses pydantic-ai Agent — model-agnostic. No Opik imports.
+Uses pydantic-ai Agent — model-agnostic. No Langfuse imports.
 
 Design:
 - All ground-truth actions for the same semantic name are grouped into ONE prompt with

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 @dataclass
 class TaskEvalResult:
-    """All per-task metrics, ready for conversion to Opik ScoreResult objects."""
+    """All per-task metrics, ready for conversion to Langfuse Evaluation objects."""
 
     # ── Tool calls — literal agent invocations (efficiency tracking) ─────────
     total_tool_calls: int = 0

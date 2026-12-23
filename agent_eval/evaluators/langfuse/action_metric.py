@@ -1,5 +1,5 @@
 """
-Opik wrapper for action-based evaluation (semantic space).
+Langfuse evaluator for action-based evaluation (semantic space).
 
 Runs the action mapper ONCE (the single source of truth) to turn the agent's literal
 tool calls into a flat sequence of semantic action instances, then scores:
@@ -15,7 +15,7 @@ and the mapper LLM pass runs only once.
 import asyncio
 from pathlib import Path
 
-from opik.evaluation.metrics import base_metric, score_result
+from langfuse import Evaluation
 
 from agent_eval.evaluators.core.action_mapper import map_action_calls
 from agent_eval.evaluators.core.action_params import (
@@ -88,20 +88,20 @@ def _serialize_matches(output: ActionParamsOutput) -> list[dict]:
     ]
 
 
-class ActionMetric(base_metric.BaseMetric):
+class ActionMetric:
+    __name__ = "action"  # name of the evaluator span in Langfuse
+
     def __init__(self, judge_model_path: Path):
-        # track=False: see ResultAccuracyMetric — avoids per-metric span that triggers
-        # the dataset-compare "Avg of N trials" duplication.
-        super().__init__(name="action", track=False)
         self._judge_model = JudgeModel(judge_model_path)
 
-    def score(
+    async def __call__(
         self,
+        *,
         input: dict,
-        output: dict,
-        expected_output: dict,
-        **kwargs,
-    ) -> list[score_result.ScoreResult]:
+        output: dict | None,
+        expected_output: dict | None = None,
+        **_,
+    ) -> list[Evaluation]:
         user_prompt = (input or {}).get("prompt", "")
         out = output or {}
 
@@ -117,33 +117,26 @@ class ActionMetric(base_metric.BaseMetric):
         required_minimal = action_chain.minimal.required_actions
         required_optimal = action_chain.optimal.required_actions
 
-        async def _run_all():
-            mapper_output = await map_action_calls(
-                actual_tool_calls=actual_tool_calls,
-                available_tool_names=available_tool_names,
-                mcp_version=mcp_version,
-                semantic_layer_dir=_SEMANTIC_LAYER_DIR,
-                judge_model=self._judge_model,
-            )
-            instances = mapper_output.instances
-            params_minimal, params_optimal, trajectory = await asyncio.gather(
-                judge_action_params(
-                    self._judge_model, user_prompt, instances, required_minimal
-                ),
-                judge_action_params(
-                    self._judge_model, user_prompt, instances, required_optimal
-                ),
-                compute_trajectory_adherence(
-                    self._judge_model, action_chain, instances, user_prompt
-                ),
-            )
-            return mapper_output, params_minimal, params_optimal, trajectory
-
-        mapper_output, params_minimal, params_optimal, trajectory = asyncio.run(
-            _run_all()
+        mapper_output = await map_action_calls(
+            actual_tool_calls=actual_tool_calls,
+            available_tool_names=available_tool_names,
+            mcp_version=mcp_version,
+            semantic_layer_dir=_SEMANTIC_LAYER_DIR,
+            judge_model=self._judge_model,
+        )
+        instances = mapper_output.instances
+        params_minimal, params_optimal, trajectory = await asyncio.gather(
+            judge_action_params(
+                self._judge_model, user_prompt, instances, required_minimal
+            ),
+            judge_action_params(
+                self._judge_model, user_prompt, instances, required_optimal
+            ),
+            compute_trajectory_adherence(
+                self._judge_model, action_chain, instances, user_prompt
+            ),
         )
 
-        instances = mapper_output.instances
         basics = compute_action_usage_basics(
             instances, required_minimal, required_optimal
         )
@@ -171,131 +164,123 @@ class ActionMetric(base_metric.BaseMetric):
 
         return [
             # ── mapping / observability ──────────────────────────────────────
-            score_result.ScoreResult(
+            Evaluation(
                 name="action_mapped_fraction",
                 value=mapper_output.mapped_fraction,
-                reason=f"Mapped {n_mapped} of {len(mapper_output.call_mappings)} tool calls to semantic actions",
+                comment=f"Mapped {n_mapped} of {len(mapper_output.call_mappings)} tool calls to semantic actions",
                 metadata={
                     "call_mappings": call_mappings_serializable,
                     "counts": counts,
                 },
             ),
-            score_result.ScoreResult(
+            Evaluation(
                 name="total_actions_made", value=float(basics.total_actions_made)
             ),
-            score_result.ScoreResult(
+            Evaluation(
                 name="unique_action_names", value=float(basics.unique_action_names)
             ),
-            score_result.ScoreResult(
-                name="action_success_rate", value=basics.action_success_rate
-            ),
+            Evaluation(name="action_success_rate", value=basics.action_success_rate),
             *[
-                score_result.ScoreResult(
-                    name=f"calls_{cat}", value=float(counts.get(cat, 0))
-                )
+                Evaluation(name=f"calls_{cat}", value=float(counts.get(cat, 0)))
                 for cat in _CATEGORY_SCORES
             ],
             # ── GT requirement sizes ─────────────────────────────────────────
-            score_result.ScoreResult(
+            Evaluation(
                 name="required_action_types_minimal",
                 value=float(basics.required_action_types_minimal),
             ),
-            score_result.ScoreResult(
+            Evaluation(
                 name="required_action_types_optimal",
                 value=float(basics.required_action_types_optimal),
             ),
-            score_result.ScoreResult(
+            Evaluation(
                 name="required_actions_minimal",
                 value=float(basics.required_actions_minimal),
             ),
-            score_result.ScoreResult(
+            Evaluation(
                 name="required_actions_optimal",
                 value=float(basics.required_actions_optimal),
             ),
             # ── matched counts (TP) ──────────────────────────────────────────
-            score_result.ScoreResult(
+            Evaluation(
                 name="matched_action_types_minimal",
                 value=float(basics.matched_action_types_minimal),
             ),
-            score_result.ScoreResult(
+            Evaluation(
                 name="matched_action_types_optimal",
                 value=float(basics.matched_action_types_optimal),
             ),
-            score_result.ScoreResult(
+            Evaluation(
                 name="matched_actions_minimal",
                 value=float(matched_minimal),
-                reason=reason_minimal,
+                comment=reason_minimal,
                 metadata={
                     "action_to_required_matches": _serialize_matches(params_minimal)
                 },
             ),
-            score_result.ScoreResult(
+            Evaluation(
                 name="matched_actions_optimal",
                 value=float(matched_optimal),
-                reason=reason_optimal,
+                comment=reason_optimal,
                 metadata={
                     "action_to_required_matches": _serialize_matches(params_optimal)
                 },
             ),
             # ── rates — action-type level ────────────────────────────────────
-            score_result.ScoreResult(
+            Evaluation(
                 name="precision_action_type_minimal",
                 value=rates.precision_action_type_minimal,
             ),
-            score_result.ScoreResult(
+            Evaluation(
                 name="precision_action_type_optimal",
                 value=rates.precision_action_type_optimal,
             ),
-            score_result.ScoreResult(
+            Evaluation(
                 name="recall_action_type_minimal",
                 value=rates.recall_action_type_minimal,
             ),
-            score_result.ScoreResult(
+            Evaluation(
                 name="recall_action_type_optimal",
                 value=rates.recall_action_type_optimal,
             ),
-            score_result.ScoreResult(
+            Evaluation(
                 name="f1_action_type_minimal", value=rates.f1_action_type_minimal
             ),
-            score_result.ScoreResult(
+            Evaluation(
                 name="f1_action_type_optimal", value=rates.f1_action_type_optimal
             ),
             # ── rates — action-instance level ────────────────────────────────
-            score_result.ScoreResult(
+            Evaluation(
                 name="precision_action_minimal",
                 value=rates.precision_action_minimal,
-                reason=reason_minimal,
+                comment=reason_minimal,
             ),
-            score_result.ScoreResult(
+            Evaluation(
                 name="precision_action_optimal",
                 value=rates.precision_action_optimal,
-                reason=reason_optimal,
+                comment=reason_optimal,
             ),
-            score_result.ScoreResult(
+            Evaluation(
                 name="recall_action_minimal",
                 value=rates.recall_action_minimal,
-                reason=reason_minimal,
+                comment=reason_minimal,
             ),
-            score_result.ScoreResult(
+            Evaluation(
                 name="recall_action_optimal",
                 value=rates.recall_action_optimal,
-                reason=reason_optimal,
+                comment=reason_optimal,
             ),
-            score_result.ScoreResult(
-                name="f1_action_minimal", value=rates.f1_action_minimal
-            ),
-            score_result.ScoreResult(
-                name="f1_action_optimal", value=rates.f1_action_optimal
-            ),
+            Evaluation(name="f1_action_minimal", value=rates.f1_action_minimal),
+            Evaluation(name="f1_action_optimal", value=rates.f1_action_optimal),
             # ── trajectory ───────────────────────────────────────────────────
-            score_result.ScoreResult(
+            Evaluation(
                 name="trajectory_adherence_minimal",
                 value=trajectory.score_minimal,
-                reason=trajectory.explanation_minimal,
+                comment=trajectory.explanation_minimal,
             ),
-            score_result.ScoreResult(
+            Evaluation(
                 name="trajectory_adherence_optimal",
                 value=trajectory.score_optimal,
-                reason=trajectory.explanation_optimal,
+                comment=trajectory.explanation_optimal,
             ),
         ]

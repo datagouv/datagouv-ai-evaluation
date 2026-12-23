@@ -11,6 +11,9 @@ Covers:
 import asyncio
 from pathlib import Path
 
+import pytest
+import yaml
+
 from agent_eval.evaluators.core.action_mapper import (
     CATEGORY_DATAGOUV_CLI,
     CATEGORY_MCP_TOOL,
@@ -21,6 +24,7 @@ from agent_eval.evaluators.core.action_usage import (
     compute_action_usage_basics,
     compute_action_usage_rates,
 )
+from agent_eval.semantic_layer.resolver import SemanticLayerResolver
 from agent_eval.tasks.loader import RequiredAction, RequiredActionArg
 
 _SEMANTIC_LAYER_DIR = (
@@ -122,3 +126,18 @@ def test_action_success_rate_with_error():
     basics = compute_action_usage_basics(instances, [], [])
     assert basics.total_actions_made == 2
     assert basics.action_success_rate == 0.5
+
+
+_MCP_VERSIONS = yaml.safe_load(
+    (_SEMANTIC_LAYER_DIR.parents[1] / "benchmark/config/mcp_versions.yml").read_text()
+)["mcp_versions"]
+
+
+@pytest.mark.parametrize("version", [str(v["version"]) for v in _MCP_VERSIONS])
+def test_every_configured_mcp_version_is_mapped(version):
+    """An unmapped version does not fail a run: it silently ruins the action scores."""
+    resolver = SemanticLayerResolver(_SEMANTIC_LAYER_DIR)
+    for action in resolver.action_names():
+        assert resolver.resolve_tool_names(action, "mcp", version), action
+    for arg in ("query", "dataset_id", "resource_id", "dataservice_id"):
+        assert resolver.resolve_arg_name(arg, "mcp", version) == arg

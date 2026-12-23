@@ -1,14 +1,12 @@
 """
-Experiment-level metric aggregation for Opik.
-Replaces the old experiment_metrics.py (micro confusion matrix approach).
-Aggregates task-level ScoreResults into totals and averages per the metrics spec.
+Experiment-level metric aggregation, run as a Langfuse run evaluator.
+Aggregates task-level evaluations into totals and averages per the metrics spec.
 """
 
 from collections import defaultdict
-from typing import List
 
-from opik.evaluation import test_result
-from opik.evaluation.metrics import score_result
+from langfuse import Evaluation
+from langfuse.experiment import ExperimentItemResult
 
 # Metrics that should be summed across tasks (raw counts)
 _TOTAL_METRICS = {
@@ -71,15 +69,15 @@ _AVG_METRICS = {
 
 
 def compute_experiment_metrics(
-    test_results: List[test_result.TestResult],
-) -> List[score_result.ScoreResult]:
+    *, item_results: list[ExperimentItemResult], **_
+) -> list[Evaluation]:
     """
-    Aggregate task-level ScoreResults into experiment-level scores.
+    Aggregate task-level evaluations into experiment-level scores.
     - Totals: raw counts summed across all tasks
     - Averages: rates/scores averaged across all tasks
     - Failure modes: summed across tasks (higher = more tasks with that failure)
     """
-    n = len(test_results)
+    n = len(item_results)
     if n == 0:
         return []
 
@@ -91,8 +89,8 @@ def compute_experiment_metrics(
     # Collect all known failure mode names from task results
     failure_mode_names: set[str] = set()
 
-    for result in test_results:
-        scores = {sr.name: sr.value for sr in (result.score_results or [])}
+    for result in item_results:
+        scores = {e.name: float(e.value) for e in result.evaluations}
 
         for name, value in scores.items():
             if name in _TOTAL_METRICS:
@@ -105,15 +103,15 @@ def compute_experiment_metrics(
                 failure_mode_totals[name] += value
                 failure_mode_names.add(name)
 
-    output: list[score_result.ScoreResult] = []
+    output: list[Evaluation] = []
 
     for name in sorted(_TOTAL_METRICS):
         if name in totals:
             output.append(
-                score_result.ScoreResult(
+                Evaluation(
                     name=f"total_{name}" if not name.startswith("total_") else name,
                     value=totals[name],
-                    reason=f"Sum across {n} tasks",
+                    comment=f"Sum across {n} tasks",
                 )
             )
 
@@ -121,19 +119,19 @@ def compute_experiment_metrics(
         count = avg_counts.get(name, 0)
         if count > 0:
             output.append(
-                score_result.ScoreResult(
+                Evaluation(
                     name=f"avg_{name}",
                     value=avg_sums[name] / count,
-                    reason=f"Mean across {count} tasks",
+                    comment=f"Mean across {count} tasks",
                 )
             )
 
     for name in sorted(failure_mode_names):
         output.append(
-            score_result.ScoreResult(
+            Evaluation(
                 name=f"failure_{name}",
                 value=failure_mode_totals[name],
-                reason=f"Tasks with this failure mode (out of {n})",
+                comment=f"Tasks with this failure mode (out of {n})",
             )
         )
 

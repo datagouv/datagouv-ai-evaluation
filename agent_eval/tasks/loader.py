@@ -1,46 +1,8 @@
-import hashlib
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
-
-# Fixed epoch anchor for deterministic UUID v7 item IDs (2024-01-01T00:00:00Z in ms).
-# Opik 2.x requires UUID v7; using a fixed timestamp keeps IDs stable across runs.
-_EPOCH_MS = 1704067200000
-
-
-def _task_id_to_uuid7(task_id: str, version: str = "") -> str:
-    """Deterministic UUID v7 derived from task_id (and optional dataset version).
-
-    Version nibble = 7, variant = 10 (RFC 4122), timestamp fixed at _EPOCH_MS.
-    Random bits come from SHA-256 of `task_id[:version]` — unique and stable per
-    (task_id, version). Bumping `version` yields entirely new ids so a refreshed
-    dataset doesn't collide with orphaned `dataset_item_versions` rows from prior
-    submissions (Opik's API delete does NOT cascade to ClickHouse).
-    """
-    key = f"{task_id}:{version}" if version else task_id
-    h = hashlib.sha256(key.encode()).digest()
-    b = bytearray(16)
-    # Bytes 0-5: 48-bit timestamp
-    ts = _EPOCH_MS
-    b[0] = (ts >> 40) & 0xFF
-    b[1] = (ts >> 32) & 0xFF
-    b[2] = (ts >> 24) & 0xFF
-    b[3] = (ts >> 16) & 0xFF
-    b[4] = (ts >> 8) & 0xFF
-    b[5] = ts & 0xFF
-    # Byte 6: version nibble = 7, upper 4 random bits
-    b[6] = 0x70 | (h[0] & 0x0F)
-    # Byte 7: next 8 random bits
-    b[7] = h[1]
-    # Byte 8: variant bits = 10xxxxxx
-    b[8] = 0x80 | (h[2] & 0x3F)
-    # Bytes 9-15: remaining random bits
-    b[9:16] = h[3:10]
-    return str(uuid.UUID(bytes=bytes(b)))
-
 
 # ── Data model ────────────────────────────────────────────────────────────────
 
@@ -225,13 +187,13 @@ def load_all_tasks(tasks_dir: Path, status_filter: str = "active") -> list[Task]
     return tasks
 
 
-def task_to_opik_item(task: Task, version: str = "") -> dict:
-    """Convert a Task into an Opik DatasetItem-compatible dict.
+def langfuse_item_id(task: Task) -> str:
+    """Stable dataset item id: Langfuse versions the item's content under this id."""
+    return f"datagouv-{task.task_id}"
 
-    `version` is folded into the item id so bumping it yields fresh ids (used to
-    cleanly re-seed the dataset when tasks change; see `DATASET_VERSION` in
-    run_experiments.py).
-    """
+
+def task_to_langfuse_item(task: Task) -> dict:
+    """Convert a Task into the arguments of Langfuse's `create_dataset_item`."""
 
     def action_chain_level_to_dict(level: ActionChainLevel) -> dict:
         return {
@@ -253,7 +215,7 @@ def task_to_opik_item(task: Task, version: str = "") -> dict:
         }
 
     return {
-        "id": _task_id_to_uuid7(task.task_id, version),
+        "id": langfuse_item_id(task),
         "input": {
             "prompt": task.prompt,
             "task_id": task.task_id,

@@ -1,7 +1,10 @@
 mcp_versions:
-  - version: "0.2.24"
+  - version: "1.0.3"
     active: True
     server_url: "https://mcp.data.gouv.fr/mcp"
+  - version: "1.0.4.dev11"
+    active: False
+    server_url: "https://mcp.preprod.data.gouv.fr/mcp"
   - version: "local"
     active: False
     server_url: "http://127.0.0.1:8000/mcp"

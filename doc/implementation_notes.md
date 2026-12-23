@@ -4,7 +4,11 @@ Decisions, dead ends, and things to remember so we don't re-litigate them.
 
 ---
 
-## Evaluation platform: why Opik
+## Evaluation platform: Langfuse (previously Opik)
+
+The project ran on Opik until December 2026, then moved to Langfuse v4 (server), with the Python SDK v5: the two are versioned separately. Past Opik results were not migrated. The comparison below is the original one, which led to choosing Opik.
+
+<!-- TODO: say why the "UI dense/complex" blocker recorded below no longer decides the choice. -->
 
 ### What we needed
 
@@ -23,11 +27,13 @@ Decisions, dead ends, and things to remember so we don't re-litigate them.
 | **DeepEval** | Considered | Well-known, broad metric library, used by IAE. **Blocker:** the OSS package has no self-hosted UI; the free cloud is capped at one project / two users. We still mine DeepEval's metric definitions — see `metrics.md`. |
 | **ZenML** | Considered | Whole MLOps platform covering training + GenAI, akin to an open-source Dataiku. **Blocker:** too many concepts and features for an eval-focused project. |
 | **RAGAS** | Skimmed | RAG-oriented; useful as a **source of metric definitions** (tool-call F1, topic adherence ideas — see `metrics.md`), not as a platform here. |
-| **Opik** | **Selected** | Open-source self-hosted UI, native experiment-level aggregation via `evaluate()`, OpenAI-compatible model setup, low UI complexity for non-engineers. Known quirks (compare-view fan-out across versions, OTLP duplicate ingestion) are documented in this file and worked around. |
+| **Opik** | Selected at the time, since replaced | Open-source self-hosted UI, native experiment-level aggregation via `evaluate()`, OpenAI-compatible model setup, low UI complexity for non-engineers. Known quirks (compare-view fan-out across versions, OTLP duplicate ingestion) had to be worked around. |
 
 ### Operational notes
 
-Opik runs locally via Docker (`./opik.sh`). The Python SDK (`opik`) handles dataset management, experiment runs, and scoring. All trace data is stored locally.
+Langfuse runs locally via Docker (`docker compose up` in the Langfuse repo). The Python SDK (`langfuse`) handles dataset management, experiment runs, and scoring. All trace data is stored locally. The three `LANGFUSE_*` settings are required: without a base URL, the SDK would send everything to Langfuse Cloud.
+
+**Dependencies:** we install `pydantic-ai-slim[mcp,openai]`, not `pydantic-ai`. The full package pulls in `logfire`, and the version locked at the time (4.33) capped OpenTelemetry below what the Langfuse SDK needs.
 
 ---
 
@@ -55,11 +61,11 @@ Early versions had a silent fallback to `openai:gpt-4o-mini` in both argparse an
 
 ## Metric architecture
 
-All metrics are implemented as Opik `BaseMetric` subclasses in `agent_eval/evaluators/opik/`. The actual LLM judge logic lives in `agent_eval/evaluators/core/` (no Opik dependency), called via `asyncio.run()` from the metric `score()` method.
+All metrics are async callables returning Langfuse `Evaluation` objects, in `agent_eval/evaluators/langfuse/`. The actual LLM judge logic lives in `agent_eval/evaluators/core/` (no Langfuse dependency).
 
 ### Why failure modes are in `ResultAccuracyMetric`
 
-Opik metrics run independently and cannot share Python objects — only numeric scores flow between them via `kwargs`. Failure mode detection needs context that only `ResultAccuracyMetric` has: the list of failed criteria (with reasons), actual tool calls, and required tool chains. Moving failure mode detection into `ResultAccuracyMetric` was the only way to give the judge enough signal without duplicating LLM calls.
+Evaluators run independently and cannot share Python objects. Failure mode detection needs context that only `ResultAccuracyMetric` has: the list of failed criteria (with reasons), actual tool calls, and required tool chains. Moving failure mode detection into `ResultAccuracyMetric` was the only way to give the judge enough signal without duplicating LLM calls.
 
 ### Failure modes scenario scope
 
@@ -71,136 +77,67 @@ Efficiency metrics (latency, token usage, time/token efficiency) were originally
 
 ---
 
-## Tracing: what was tried and what works
+## Tracing
 
-We need traces to show the agent's internal execution (LLM calls, MCP tool calls) nested inside the Opik evaluation experiment trace.
-
-### Attempt 1: Raw OTEL gRPC (port 4317) — failed
-
-Initial `tracing.py` used `opentelemetry-exporter-otlp-proto-grpc` pointing to `localhost:4317`. Opik's local Docker setup does not run an OTEL collector on that port. The exporter silently retried on every task, adding latency.
-
-**Fix**: Added a TCP preflight check in `setup_tracing()` that raises `RuntimeError` immediately if the endpoint is unreachable, so failures are loud rather than silent.
-
-### Attempt 2: logfire + OTEL context bridge — failed to nest
-
-Switched to `logfire` (the correct Opik/pydantic-ai integration). The Opik pydantic-ai integration doc specifies:
-```bash
-OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:5173/api/v1/private/otel
-```
-(not port 4317 — port 5173 is the Opik frontend which proxies OTLP).
-
-`logfire.configure(send_to_logfire=False)` + `logfire.instrument_pydantic_ai()` sends pydantic-ai spans to Opik via OTLP. However, these appear as **separate, standalone traces** in the Opik UI — not nested under the evaluation experiment trace.
-
-We tried injecting the Opik evaluation span's `trace_id` and `id` as the OTEL parent context (converting UUID → 128-bit int / 64-bit int) before `asyncio.run()`. This did not connect the traces. The Opik backend stores SDK-created spans and OTLP-ingested spans in separate namespaces: even if they share the same trace_id format, they are not joined in the UI.
-
-**Conclusion**: The Opik OTLP endpoint and the Opik SDK are two separate ingestion paths. You cannot mix them in the same trace view.
-
-### Attempt 3: Opik SDK `@opik.track` — works
-
-The solution is to stay entirely within the Opik SDK. Using `@opik.track` on the agent runner function creates spans via the same SDK path as the evaluation framework, so they nest naturally.
-
-`_run_agent_and_log()` (decorated with `@opik.track(type="llm")`) runs inside `asyncio.run()`, which copies the current `contextvars.Context` (where Opik's `task` span is active). The decorator reads that context and creates `agent:model-name` as a child span. Each tool call is then logged as a further child via `_log_tool_call()` (decorated with `@opik.track(type="tool")`).
-
-The resulting trace hierarchy:
-```
-evaluation_task                    ← Opik engine
-  task                             ← Opik engine wrapper
-    agent:<model-name>             ← @opik.track, includes prompt/answer/tokens
-      llm_turn_1                   ← @opik.track, one per ModelResponse
-        <tool_name>                ← @opik.track, args + result[:4000]
-        thinking                   ← @opik.track, only if ThinkingPart present
-      llm_turn_N                   ← final answer turn
-  metrics_calculation              ← Opik engine; children are NOT spans (metrics use track=False)
-```
-The scoring metrics (`ResultAccuracyMetric`, `ToolCallStatsMetric`, `ActionMetric`) all pass `track=False` to `BaseMetric.__init__`, so they don't create per-metric child spans under `metrics_calculation`. See "Dataset versioning" below for why that matters (the dataset-compare view fans out one row per scorer span).
-
-**Important**: `logfire` is still installed as a dependency (pydantic-ai uses it for `instrument=True`), but `logfire.configure()` / `logfire.instrument_pydantic_ai()` are called in `setup_tracing()` and only affect the logfire OTLP pipeline (which is separate and can be ignored or removed). The actual trace nesting comes from `@opik.track`.
-
-### Span tree detail (current implementation)
+The evaluated agent is traced by pydantic-ai itself: `Agent(instrument=InstrumentationSettings())` in `task.py` emits OpenTelemetry spans, and Langfuse is an OpenTelemetry backend. The spans use the current context, so they nest in the experiment item's trace:
 
 ```
-evaluate() trace
-└── agent:<model-name>              type="llm" — prompt / final answer / token usage
-    ├── llm_turn_1                  type="llm" — output={"text":"…"} or {} (tool-only turns)
-    │   ├── <tool_name>             type="tool" — input=args, output=result[:4000]
-    │   └── thinking                type="llm" — output={"output":"<reasoning>"} (only if ThinkingPart present)
-    ├── llm_turn_2
-    │   └── <tool_name>
-    └── llm_turn_N                  final answer turn, output={"text":"…"}
+experiment-item-run                 ← Langfuse SDK
+├── experiment-item-task            ← Langfuse SDK; item scores are attached here
+│   └── agent run                   ← pydantic-ai; one per attempt if the task is retried
+│       ├── chat <model>            ← one per model request, with tokens
+│       └── running tool            ← arguments and result
+└── experiment-item-evaluation      ← Langfuse SDK; one child per evaluator
 ```
 
-One `llm_turn_N` span is created per `ModelResponse` in `run_result.new_messages()`. Tool-only turns (model called tools without prose) have `output={}` — this is correct, not a bug.
+**Judges are not traced, on purpose.** Instrumentation is set on the evaluated agent only. `Agent.instrument_all()` would also trace every judge call. Judge explanations are in the score comments.
 
-### Opik SDK gotchas
+### SDK gotchas
 
-- **`type="general"` spans have no text area in the UI** — use `type="llm"` for any span where you want the output displayed as readable text. General spans only show a collapsed JSON blob.
-- **`capture_output=False` does NOT overwrite `update_current_span(output=…)`** — `SpanData.update()` skips `None` values, so the finalisation step is a no-op when the function returns `None`. The output set manually inside the function is preserved.
-- **`tools=individual_tools` not `tools=individual_tools or None`** — pydantic-ai's `_AgentFunctionToolset.__init__` iterates over the argument; passing `None` raises `TypeError: 'NoneType' object is not iterable` for any run where no function-type tools are registered (e.g. MCP-only capability sets).
-- **`evaluate()` needs `project_name=`** — without it, all experiment traces land in "Default Project" regardless of `OPIK_PROJECT_NAME` in `.env`.
+- **Keep `use_aggregated_usage_attribute_names=True`** (pydantic-ai 1.59+). Without it, the agent span repeats the tokens of its model requests and Langfuse counts them twice.
+- **Tasks and evaluators must be async.** `run_experiment()` calls them from a running event loop, where `asyncio.run()` raises.
+- **Do not pass a fixed `run_name`.** The experiment id is derived from the dataset and the run name, so reusing one merges a new run into the old experiment. Without it, the SDK appends a timestamp.
+- **Experiment metadata is limited to 200 characters of JSON.** Beyond that the SDK drops all of it, with only a warning. See `experiment_metadata` in `run_experiments.py`.
+- **`tools=individual_tools` not `tools=individual_tools or None`** — pydantic-ai iterates over the argument; `None` raises `TypeError: 'NoneType' object is not iterable` when no function-type tools are registered (e.g. MCP-only capability sets).
 
-### Debugging tips
+### History: tracing with Opik
 
-`[msg-diag]` log lines in `_log_messages_as_spans` are at `DEBUG` level. Re-enable with `LOG_LEVEL=DEBUG` (or `basicConfig(level=logging.DEBUG)`) to see per-message part counts and first 80 chars of each TextPart / ThinkingPart.
+Opik stored OpenTelemetry spans and SDK spans separately and could not join them in one trace. Agent spans were therefore rebuilt by hand after each run with `@opik.track`, without real timings. This is no longer needed.
 
 ### Model behaviour — intermediate reasoning text vs. ThinkingPart
 
 Two distinct things appear as "reasoning" in traces:
 
-**1. `TextPart` alongside tool calls** — prose the model emits in the same `ModelResponse` as a `ToolCallPart`. Visible as non-empty `llm_turn_N` output text blob in Opik. Model-dependent:
+**1. `TextPart` alongside tool calls** — prose the model emits in the same `ModelResponse` as a `ToolCallPart`. Visible in the output of the model request span. Model-dependent:
 
-| Model | Behaviour | Opik appearance |
+| Model | Behaviour | In the trace |
 |---|---|---|
-| `mistral-medium-latest` | One tool at a time; emits reasoning text before each subsequent tool call | Text blob inside `llm_turn_N` |
-| `gpt-4o` | Batches multiple tool calls in parallel, silently; text only in final answer | `llm_turn_N` output empty for tool turns |
-| Claude 3.x | One tool at a time + reasoning text | Text blob inside `llm_turn_N` |
+| `mistral-medium-latest` | One tool at a time; emits reasoning text before each subsequent tool call | Text next to the tool call |
+| `gpt-4o` | Batches multiple tool calls in parallel, silently; text only in final answer | Tool calls only, no text |
+| Claude 3.x | One tool at a time + reasoning text | Text next to the tool call |
 
-**2. `ThinkingPart`** — a dedicated extended-reasoning block, separate from `TextPart`. Appears as a separate `thinking` child span **nested under** `llm_turn_N` in Opik. Produced by:
-- `openai/gpt-oss-120b` (Albert API) — confirmed ✅ reasoning appears in `thinking` child span
+**2. `ThinkingPart`** — a dedicated extended-reasoning block, separate from `TextPart`. Part of the model request's output. Produced by:
+- `openai/gpt-oss-120b` (Albert API) — confirmed ✅
 - Claude 3.7+ with extended thinking explicitly enabled in the API call
 - Magistral models (`magistral-medium-2506` etc.) via `MistralThinkChunk`
 
-`mistral-medium-latest` is **not** a reasoning model and never produces `ThinkingPart`. If Langfuse shows "reasoning" for a standard Mistral run, it is capturing `TextPart` prose between tool calls — the same content that appears in `llm_turn_N` spans in Opik.
+`mistral-medium-latest` is **not** a reasoning model and never produces `ThinkingPart`. What looks like reasoning in a standard Mistral run is `TextPart` prose between tool calls.
 
-Note: if a model returns reasoning in a top-level HTTP field (`reasoning_content`) rather than inside the `content` array, pydantic-ai does **not** map it to `ThinkingPart`. logfire can see it via raw HTTP capture; our Opik spans will not.
+Note: if a model returns reasoning in a top-level HTTP field (`reasoning_content`) rather than inside the `content` array, pydantic-ai does **not** map it to `ThinkingPart`. It will not appear in the trace.
 
 ---
 
-## Dataset versioning: avoiding the compare-view "N trials" fan-out
+## Dataset: one dataset, kept in sync
 
-The Opik dataset-compare view was showing each task result duplicated as **"Avg of N trials (σ=0)"** — N grew over time (3 → 5 → 7 → 8…) and re-running the experiments never reset it. The underlying experiment data was always clean (1 experiment item per dataset item per experiment, verified via `stream_experiment_items` and direct ClickHouse counts); the duplication came purely from the backend read query.
+All tasks live in one Langfuse dataset, `datagouv_tasks`. `sync_dataset` in `run_experiments.py` runs before each evaluation:
 
-### Root cause
+- Item ids are stable (`datagouv-<task_id>`), so results of the same task stay comparable across experiments.
+- Only new or changed items are written. Langfuse versions items, and every write creates a version even when the content is identical.
+- Items whose task is no longer active are archived, not deleted. Reactivating the task restores them.
 
-Three things combined:
+After editing a task, keep in mind that older experiments were scored against its previous version.
 
-1. **Task item ids are content-deterministic** (`_task_id_to_uuid7(task.task_id)` in `agent_eval/tasks/loader.py`), so the same `dataset_item_id` is reused in every dataset.
-2. **Every `dataset.insert()` call writes a NEW full snapshot of the dataset.** Even inserting one new item re-versions every existing item — empirically verified: seeding `[A, B, C]` in one call then `insert([D])` produced A: 2 versions, B: 2, C: 2, D: 1.
-3. **`client.delete_dataset()` does NOT cascade to ClickHouse `dataset_item_versions`.** Rows orphan and persist. Each delete→recreate cycle adds another orphaned version row for the same id, so the count only ever climbed.
-
-The dataset-compare query then fans out results across all versions: **`copies = experiments_compared × versions(dataset_item_id)`** (proven by measuring 1×8=8, 2×8=16, 3×8=24).
-
-### Dead ends
-
-- **Splitting the dataset per evaluation-type / per-capabilities combo** — built on the wrong hypothesis that multiple datasets sharing item ids caused the fan-out. Reverted to a single dataset.
-- **`__internal_api__sync_hashes__()`** — its docstring claims it dedupes unchanged items, but it does not prevent new version rows in this Opik version. Removed.
-- **`--reset-dataset` flag that runs `docker exec clickhouse-client …` to clear `dataset_item_versions`** — works, but couples the eval runner to local Docker / a specific container name. Removed in favour of the versioning approach.
-
-### Solution
-
-Fold a manual version constant into both the dataset name and the item ids, and only insert when the dataset is empty:
-
-- `DATASET_VERSION = "v1"` at the top of `run_experiments.py` — **bump it when you add/edit/remove a task.**
-- Dataset name: `f"datagouv_tasks_{DATASET_VERSION}"`.
-- Item id: `_task_id_to_uuid7(task.task_id, version=DATASET_VERSION)` — the version is part of the SHA-256 input so bumping it yields entirely new ids.
-- `get_or_create_dataset` seeds only when the dataset has no items; otherwise it logs whether everything is up to date or which tasks are missing (warning the user to bump the version).
-
-Outcome:
-
-- **Steady-state runs (no task changes)** → same version → same dataset → `insert()` skipped → 1 version per item → compare fan-out = 1.
-- **Task change** → bump `DATASET_VERSION` → fresh dataset with brand-new ids → no collision with orphaned version rows → 1 version per item → compare fan-out = 1, no Docker needed.
-- **Forgot to bump** → `get_or_create_dataset` logs a warning naming the missing tasks and refuses to silently insert (which would re-version every existing item).
-
-Old versioned datasets remain in Opik as harmless orphans (different ids, never re-evaluated). Delete them via the UI when they get cluttered.
+**History:** with Opik, a manual `DATASET_VERSION` constant produced a new dataset for every task change, because its comparison view repeated each result once per item version. That constant is gone.
 
 ---
 
@@ -241,7 +178,7 @@ Path constants updated accordingly:
 - `TASKS_DIR` → `agent_eval/tasks/config`
 - `_DEFAULT_FAILURE_MODES_PATH` → `agent_eval/evaluators/core/config/failure_modes.yml`
 
-Three legacy evaluator files were deleted (`evaluators/experiment_metrics.py`, `evaluators/tool_invocation_judge.py`, `evaluators/tool_selection_match.py`) along with the now-superseded `evaluators/opik/failure_mode_metric.py`.
+Three legacy evaluator files were deleted (`evaluators/experiment_metrics.py`, `evaluators/tool_invocation_judge.py`, `evaluators/tool_selection_match.py`) along with the now-superseded `failure_mode_metric.py`.
 
 ---
 
@@ -249,13 +186,15 @@ Three legacy evaluator files were deleted (`evaluators/experiment_metrics.py`, `
 
 `validate_all_tasks()` runs HTTP checks against live data.gouv.fr resources. When `--nb-samples N` is passed (e.g. for a smoke test), only the first N tasks are validated, not the full set. This avoids validating resources for tasks that won't run.
 
+With `--skip-invalid`, all tasks are validated, those that fail are left out, and the sample is taken from the rest. Averages then cover fewer tasks, so only compare experiments run on the same ones.
+
 ## Semantic action layer
 
 Task YAMLs define ground-truth tool sequences using **semantic action names** (`search.datasets`, `get.dataset.info`, etc.) rather than MCP tool names. The semantic layer (`agent_eval/semantic_layer/config/actions.yml`) maps (action, framework, version) → concrete tool / CLI command / API endpoint at evaluation time. See [`doc/vocabulary.md`](vocabulary.md) for the naming convention and the active action list.
 
-`SemanticLayerResolver` (`agent_eval/evaluators/core/semantic_layer.py`) handles this resolution via `packaging.specifiers.SpecifierSet` for version matching. `ActionMetric.score()` runs the action mapper once and emits usage + parameter + trajectory scores from the resolved semantic actions.
+`SemanticLayerResolver` (`agent_eval/evaluators/core/semantic_layer.py`) handles this resolution via `packaging.specifiers.SpecifierSet` for version matching. `ActionMetric` runs the action mapper once and emits usage + parameter + trajectory scores from the resolved semantic actions.
 
-Semantic action → MCP tool name mapping (version `<=0.2.24`):
+Semantic action → MCP tool name mapping (any MCP version; add a version specifier when a release renames a tool):
 - `search.datasets` → `search_datasets`
 - `search.dataservices` → `search_dataservices`
 - `get.dataset.info` → `get_dataset_info`

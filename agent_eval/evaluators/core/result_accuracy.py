@@ -1,7 +1,7 @@
 """
 LLM-as-a-judge for result accuracy (criteria validation).
 Uses pydantic-ai Agent so any supported provider/model can be used.
-No Opik imports.
+No Langfuse imports.
 """
 
 import asyncio
